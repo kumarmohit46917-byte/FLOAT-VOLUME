@@ -9,6 +9,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.content.res.Configuration
+import android.graphics.Color
 import android.graphics.PixelFormat
 import android.media.AudioManager
 import android.os.Build
@@ -20,6 +21,7 @@ import android.view.LayoutInflater
 import android.view.MotionEvent
 import android.view.View
 import android.view.WindowManager
+import android.widget.FrameLayout
 import android.widget.SeekBar
 import android.widget.TextView
 import android.widget.Toast
@@ -33,7 +35,7 @@ class FloatingVolumeService : Service() {
     private lateinit var notificationManager: NotificationManager
 
     private var bubbleView: View? = null
-    private var panelView: View? = null
+    private var panelBackdrop: FrameLayout? = null
     private var bubbleParams: WindowManager.LayoutParams? = null
     private var isPanelOpen = false
 
@@ -63,10 +65,16 @@ class FloatingVolumeService : Service() {
 
         createNotificationChannel()
         val notif = buildNotification()
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-            startForeground(NOTIF_ID, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
-        } else {
-            startForeground(NOTIF_ID, notif)
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                startForeground(NOTIF_ID, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
+            } else {
+                startForeground(NOTIF_ID, notif)
+            }
+        } catch (e: Exception) {
+            Toast.makeText(this, "Service error: ${e.localizedMessage}", Toast.LENGTH_LONG).show()
+            stopSelf()
+            return
         }
 
         if (!Settings.canDrawOverlays(this)) {
@@ -87,7 +95,6 @@ class FloatingVolumeService : Service() {
 
     override fun onConfigurationChanged(newConfig: Configuration) {
         super.onConfigurationChanged(newConfig)
-        // Re-clamp bubble inside screen bounds after portrait/landscape rotation
         val view = bubbleView ?: return
         val params = bubbleParams ?: return
         val screenW = resources.displayMetrics.widthPixels
@@ -199,71 +206,93 @@ class FloatingVolumeService : Service() {
 
     private fun openPanel() {
         if (isPanelOpen) return
-        val view = LayoutInflater.from(this).inflate(R.layout.overlay_panel, null)
-        panelView = view
 
-        val panelParams = WindowManager.LayoutParams(
-            WindowManager.LayoutParams.WRAP_CONTENT,
-            WindowManager.LayoutParams.WRAP_CONTENT,
-            overlayWindowType(),
-            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
-                WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
-                WindowManager.LayoutParams.FLAG_WATCH_OUTSIDE_TOUCH,
-            PixelFormat.TRANSLUCENT
-        ).apply {
-            gravity = Gravity.CENTER
+        // Use a full-screen translucent backdrop container so:
+        // 1) Tapping outside the panel ALWAYS closes it reliably on ALL Android ROMs.
+        // 2) SeekBars & buttons inside the panel receive 100% standard touch events.
+        val backdrop = FrameLayout(this).apply {
+            setBackgroundColor(Color.parseColor("#33000000"))
+            isClickable = true
+            isFocusable = true
+            setOnClickListener { closePanel() }
         }
 
-        val btnClose = view.findViewById<TextView>(R.id.btnClosePanel)
-        val btnNormal = view.findViewById<TextView>(R.id.btnModeNormal)
-        val btnVibrate = view.findViewById<TextView>(R.id.btnModeVibrate)
-        val btnSilent = view.findViewById<TextView>(R.id.btnModeSilent)
+        val card = LayoutInflater.from(this).inflate(R.layout.overlay_panel, backdrop, false)
+        // Consume taps on the card itself so clicking empty space inside card doesn't close panel
+        card.isClickable = true
+        val cardLp = FrameLayout.LayoutParams(
+            dpToPx(286),
+            FrameLayout.LayoutParams.WRAP_CONTENT,
+            Gravity.CENTER
+        )
+        backdrop.addView(card, cardLp)
+        panelBackdrop = backdrop
 
-        val seekMedia = view.findViewById<SeekBar>(R.id.seekMedia)
-        val txtMediaPct = view.findViewById<TextView>(R.id.txtMediaPct)
-        val btnMediaMinus = view.findViewById<TextView>(R.id.btnMediaMinus)
-        val btnMediaPlus = view.findViewById<TextView>(R.id.btnMediaPlus)
+        val panelParams = WindowManager.LayoutParams(
+            WindowManager.LayoutParams.MATCH_PARENT,
+            WindowManager.LayoutParams.MATCH_PARENT,
+            overlayWindowType(),
+            WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+            PixelFormat.TRANSLUCENT
+        )
 
-        val seekRing = view.findViewById<SeekBar>(R.id.seekRing)
-        val txtRingPct = view.findViewById<TextView>(R.id.txtRingPct)
+        val btnClose = card.findViewById<TextView>(R.id.btnClosePanel)
+        val btnNormal = card.findViewById<TextView>(R.id.btnModeNormal)
+        val btnVibrate = card.findViewById<TextView>(R.id.btnModeVibrate)
+        val btnSilent = card.findViewById<TextView>(R.id.btnModeSilent)
 
-        val seekAlarm = view.findViewById<SeekBar>(R.id.seekAlarm)
-        val txtAlarmPct = view.findViewById<TextView>(R.id.txtAlarmPct)
+        val seekMedia = card.findViewById<SeekBar>(R.id.seekMedia)
+        val txtMediaPct = card.findViewById<TextView>(R.id.txtMediaPct)
+        val btnMediaMinus = card.findViewById<TextView>(R.id.btnMediaMinus)
+        val btnMediaPlus = card.findViewById<TextView>(R.id.btnMediaPlus)
+
+        val seekRing = card.findViewById<SeekBar>(R.id.seekRing)
+        val txtRingPct = card.findViewById<TextView>(R.id.txtRingPct)
+
+        val seekAlarm = card.findViewById<SeekBar>(R.id.seekAlarm)
+        val txtAlarmPct = card.findViewById<TextView>(R.id.txtAlarmPct)
 
         fun refreshModeButtons() {
-            val mode = audioManager.ringerMode
+            val mode = try { audioManager.ringerMode } catch (_: Exception) { AudioManager.RINGER_MODE_NORMAL }
             btnNormal.setBackgroundResource(if (mode == AudioManager.RINGER_MODE_NORMAL) R.drawable.bg_mode_btn_active else R.drawable.bg_mode_btn)
             btnVibrate.setBackgroundResource(if (mode == AudioManager.RINGER_MODE_VIBRATE) R.drawable.bg_mode_btn_active else R.drawable.bg_mode_btn)
             btnSilent.setBackgroundResource(if (mode == AudioManager.RINGER_MODE_SILENT) R.drawable.bg_mode_btn_active else R.drawable.bg_mode_btn)
         }
 
-        fun safeSetVolume(stream: Int, value: Int): Boolean {
-            return try {
-                audioManager.setStreamVolume(stream, value, 0)
-                true
+        fun readAndShow(stream: Int, seek: SeekBar, label: TextView) {
+            val max = audioManager.getStreamMaxVolume(stream).coerceAtLeast(1)
+            val actual = audioManager.getStreamVolume(stream).coerceIn(0, max)
+            seek.max = max
+            seek.progress = actual
+            label.text = "${(actual * 100) / max}%"
+        }
+
+        fun setVolumeSafely(stream: Int, value: Int, showUi: Boolean, seek: SeekBar, label: TextView) {
+            val flags = if (showUi) AudioManager.FLAG_SHOW_UI else 0
+            try {
+                audioManager.setStreamVolume(stream, value, flags)
             } catch (_: SecurityException) {
-                Toast.makeText(this, "पहले DND Permission दें", Toast.LENGTH_SHORT).show()
-                false
+                Toast.makeText(this, "Silent/DND Permission दें", Toast.LENGTH_SHORT).show()
+            } catch (e: Exception) {
+                Toast.makeText(this, "Volume error: ${e.localizedMessage}", Toast.LENGTH_SHORT).show()
             }
+            // Always read back REAL hardware volume so percentage never lies
+            readAndShow(stream, seek, label)
+            if (stream == AudioManager.STREAM_RING) refreshModeButtons()
         }
 
         fun bindStream(stream: Int, seek: SeekBar, label: TextView) {
-            val max = audioManager.getStreamMaxVolume(stream).coerceAtLeast(1)
-            val cur = audioManager.getStreamVolume(stream).coerceIn(0, max)
-            seek.max = max
-            seek.progress = cur
-            label.text = "${(cur * 100) / max}%"
+            readAndShow(stream, seek, label)
             seek.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
                 override fun onProgressChanged(sb: SeekBar?, progress: Int, fromUser: Boolean) {
                     if (fromUser) {
-                        if (safeSetVolume(stream, progress)) {
-                            label.text = "${(progress * 100) / max}%"
-                            if (stream == AudioManager.STREAM_RING) refreshModeButtons()
-                        }
+                        setVolumeSafely(stream, progress, false, seek, label)
                     }
                 }
                 override fun onStartTrackingTouch(sb: SeekBar?) = Unit
-                override fun onStopTrackingTouch(sb: SeekBar?) = Unit
+                override fun onStopTrackingTouch(sb: SeekBar?) {
+                    sb?.let { setVolumeSafely(stream, it.progress, true, seek, label) }
+                }
             })
         }
 
@@ -273,31 +302,33 @@ class FloatingVolumeService : Service() {
         refreshModeButtons()
 
         btnMediaMinus.setOnClickListener {
-            val max = audioManager.getStreamMaxVolume(AudioManager.STREAM_MUSIC).coerceAtLeast(1)
-            val next = (audioManager.getStreamVolume(AudioManager.STREAM_MUSIC) - 1).coerceAtLeast(0)
-            if (safeSetVolume(AudioManager.STREAM_MUSIC, next)) {
-                seekMedia.progress = next
-                txtMediaPct.text = "${(next * 100) / max}%"
-            }
+            try {
+                audioManager.adjustStreamVolume(
+                    AudioManager.STREAM_MUSIC,
+                    AudioManager.ADJUST_LOWER,
+                    AudioManager.FLAG_SHOW_UI
+                )
+            } catch (_: Exception) { }
+            readAndShow(AudioManager.STREAM_MUSIC, seekMedia, txtMediaPct)
         }
 
         btnMediaPlus.setOnClickListener {
-            val max = audioManager.getStreamMaxVolume(AudioManager.STREAM_MUSIC).coerceAtLeast(1)
-            val next = (audioManager.getStreamVolume(AudioManager.STREAM_MUSIC) + 1).coerceAtMost(max)
-            if (safeSetVolume(AudioManager.STREAM_MUSIC, next)) {
-                seekMedia.progress = next
-                txtMediaPct.text = "${(next * 100) / max}%"
-            }
+            try {
+                audioManager.adjustStreamVolume(
+                    AudioManager.STREAM_MUSIC,
+                    AudioManager.ADJUST_RAISE,
+                    AudioManager.FLAG_SHOW_UI
+                )
+            } catch (_: Exception) { }
+            readAndShow(AudioManager.STREAM_MUSIC, seekMedia, txtMediaPct)
         }
 
         btnNormal.setOnClickListener {
             try {
                 audioManager.ringerMode = AudioManager.RINGER_MODE_NORMAL
                 refreshModeButtons()
-                val ringMax = audioManager.getStreamMaxVolume(AudioManager.STREAM_RING).coerceAtLeast(1)
-                val ringCur = audioManager.getStreamVolume(AudioManager.STREAM_RING).coerceIn(0, ringMax)
-                seekRing.progress = ringCur
-                txtRingPct.text = "${(ringCur * 100) / ringMax}%"
+                readAndShow(AudioManager.STREAM_RING, seekRing, txtRingPct)
+                Toast.makeText(this, "Sound मोड चालू", Toast.LENGTH_SHORT).show()
             } catch (_: SecurityException) {
                 openDndSettings()
             }
@@ -307,6 +338,7 @@ class FloatingVolumeService : Service() {
             try {
                 audioManager.ringerMode = AudioManager.RINGER_MODE_VIBRATE
                 refreshModeButtons()
+                Toast.makeText(this, "Vibrate मोड चालू", Toast.LENGTH_SHORT).show()
             } catch (_: SecurityException) {
                 openDndSettings()
             }
@@ -321,6 +353,7 @@ class FloatingVolumeService : Service() {
             try {
                 audioManager.ringerMode = AudioManager.RINGER_MODE_SILENT
                 refreshModeButtons()
+                Toast.makeText(this, "Silent मोड चालू", Toast.LENGTH_SHORT).show()
             } catch (_: SecurityException) {
                 openDndSettings()
             }
@@ -328,15 +361,8 @@ class FloatingVolumeService : Service() {
 
         btnClose.setOnClickListener { closePanel() }
 
-        view.setOnTouchListener { _, event ->
-            if (event.action == MotionEvent.ACTION_OUTSIDE) {
-                closePanel()
-                true
-            } else false
-        }
-
         try {
-            windowManager.addView(view, panelParams)
+            windowManager.addView(backdrop, panelParams)
             isPanelOpen = true
         } catch (e: Exception) {
             Toast.makeText(this, "Panel error: ${e.localizedMessage}", Toast.LENGTH_SHORT).show()
@@ -354,12 +380,12 @@ class FloatingVolumeService : Service() {
     }
 
     private fun closePanel() {
-        panelView?.let {
+        panelBackdrop?.let {
             try {
                 windowManager.removeView(it)
             } catch (_: Exception) { }
         }
-        panelView = null
+        panelBackdrop = null
         isPanelOpen = false
     }
 
